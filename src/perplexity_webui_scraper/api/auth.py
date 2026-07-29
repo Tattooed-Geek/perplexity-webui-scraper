@@ -1,6 +1,6 @@
 """Authentication helpers for the API server.
 
-``extract_token()`` validates the ``Authorization: Bearer`` header.
+``extract_token()`` resolves the session token from the server-owned cookie file.
 ``ClientPool`` maintains a per-token cache of ``Perplexity`` client instances
 to avoid recreating HTTP sessions on every request.
 """
@@ -15,29 +15,49 @@ from perplexity_webui_scraper.config.client import ClientConfig
 
 
 def extract_token(authorization: str | None) -> str:
-    """Extract the raw session token from the Authorization header.
+    """Resolve the Perplexity session token for this request.
 
-    Falls back to the saved cookie file (``.perplexity_cookie``) when no
-    Authorization header is provided, so the OTP web flow can persist the
-    token and the API server picks it up automatically.
+    The server owns the credential: the token always comes from the saved
+    cookie file (written by the ``/admin`` OTP flow).  Any inbound
+    ``Authorization`` header is deliberately **ignored**.
+
+    Rationale: this proxy is the only component that knows the current valid
+    session JWT, and that JWT rotates.  OpenAI-compatible clients (Hermes,
+    Open WebUI, SDKs) cannot send an empty ``api_key``, so they are forced to
+    send *some* bearer.  Honouring it meant a placeholder like ``dummy`` was
+    forwarded to Perplexity and 403'd, while a real token had to be copied
+    into every client and re-copied on each rotation.  Ignoring the header
+    makes any bearer inert: clients send a throwaway string and the proxy
+    substitutes the live cookie, so rotation is a server-side concern only.
+
+    Set ``PERPLEXITY_ALLOW_CLIENT_TOKEN=1`` to restore the old behaviour of
+    preferring a client-supplied bearer (useful for multi-tenant setups where
+    each caller brings its own Perplexity account).
 
     Args:
-        authorization: Raw value of the ``Authorization`` header.
+        authorization: Raw value of the ``Authorization`` header. Ignored
+            unless ``PERPLEXITY_ALLOW_CLIENT_TOKEN`` is enabled.
 
     Returns:
         The session token string.
 
     Raises:
-        HTTPException: 401 if no token is available from either source.
+        HTTPException: 401 if no token is available from the cookie file.
     """
-    if authorization and authorization.startswith(AUTH_BEARER_PREFIX):
+    from os import getenv
+
+    _allow_client_token = str(
+        getenv("PERPLEXITY_ALLOW_CLIENT_TOKEN", "") or ""
+    ).strip().lower() in {"1", "true", "yes", "on"}
+
+    if _allow_client_token and authorization and authorization.startswith(AUTH_BEARER_PREFIX):
         token = authorization[len(AUTH_BEARER_PREFIX) :]
         if token:
             return token
 
-    # Fallback: load from saved cookie file (set by the /admin OTP flow).
+    # Server-owned credential: load from the saved cookie file (set by the
+    # /admin OTP flow).
     # Override the location with PERPLEXITY_COOKIE_FILE.
-    from os import getenv
     from pathlib import Path
 
     env_path = getenv("PERPLEXITY_COOKIE_FILE")
