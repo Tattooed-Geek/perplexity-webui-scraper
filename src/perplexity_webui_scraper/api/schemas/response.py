@@ -16,13 +16,15 @@ class ModelObject(BaseModel):
     Attributes:
         id: Canonical model ID (e.g. ``"perplexity/best"``).
         object: Always ``"model"``.
-        created: Unix timestamp (always ``0`` — not tracked).
+        created: Unix timestamp. Defaults to server start time so clients
+            (e.g. Open WebUI) that render this as a date do not show
+            "unknown" / epoch 1970.
         owned_by: Model provider string.
     """
 
     id: str
     object: Literal["model"] = "model"
-    created: int = 0
+    created: int = Field(default_factory=lambda: int(time()))
     owned_by: str = "perplexity"
     perplexity: ModelCatalogMetadata
 
