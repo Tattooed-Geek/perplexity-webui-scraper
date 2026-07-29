@@ -100,8 +100,12 @@ def process_sse_data(
             raw_data=str(data),
         )
 
-    if "text" not in data and "blocks" not in data:
+    if not data.get("text") and "blocks" not in data:
         return None, [], search_results, {}
+
+    # Schematized API format: blocks with workflow_block — use only when text is empty
+    if "blocks" in data and not data.get("text"):
+        return _process_blocks(data["blocks"], search_results, citation_mode)
 
     try:
         json_data = loads(data["text"])
@@ -205,6 +209,64 @@ def format_citations(
         return m.group(0)
 
     return CITATION_PATTERN.sub(replacer, text)
+
+
+def _process_blocks(
+    blocks: list[dict[str, Any]],
+    search_results: list[SearchResultItem],
+    citation_mode: CitationMode,
+) -> tuple[str | None, list[str], list[SearchResultItem], dict[str, Any]]:
+    """Process schematized API blocks (workflow_block format).
+
+    Extracts text from workflow_block → steps → items → payload.text_payload.text.
+    Also collects web_results from sources_payload items.
+    """
+    from perplexity_webui_scraper.core.response import SearchResultItem  # noqa: PLC0415
+
+    answer: str | None = None
+    chunks: list[str] = []
+    updated_results = search_results
+
+    for block in blocks:
+        if block.get("intended_usage") != "ask_text":
+            continue
+
+        wb = block.get("workflow_block", {})
+        if wb.get("status") != "WORKFLOW_COMPLETED":
+            continue
+
+        for step in wb.get("steps", []):
+            for item in step.get("items", []):
+                payload = item.get("payload", {})
+
+                # Extract text from text_payload
+                tp = payload.get("text_payload", {})
+                if tp.get("text"):
+                    answer = tp["text"]
+                    if tp.get("chunks"):
+                        chunks = tp["chunks"]
+
+                # Extract sources from sources_payload
+                sp = payload.get("sources_payload", {})
+                if sp.get("sources"):
+                    updated_results = [
+                        SearchResultItem(
+                            title=s.get("title") or s.get("name"),
+                            snippet=s.get("snippet"),
+                            url=s.get("url"),
+                        )
+                        for s in sp["sources"]
+                        if isinstance(s, dict)
+                    ]
+
+    formatted_answer = format_citations(answer, citation_mode, updated_results)
+    formatted_chunks = [
+        c for c in chunks
+        if c is not None
+        and (fc := format_citations(c, citation_mode, updated_results)) is not None
+    ]
+
+    return formatted_answer, formatted_chunks, updated_results, {}
 
 
 # ---------------------------------------------------------------------------

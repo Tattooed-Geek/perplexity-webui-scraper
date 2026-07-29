@@ -184,7 +184,8 @@ class Conversation:
             read_write_token=self._read_write_token,
         )
 
-        self._http.init_search(query)
+        # init_search disabled: returns 403 with current Perplexity API
+        # self._http.init_search(query)
 
         if stream:
             self._stream_generator = self._stream(payload)
@@ -261,7 +262,7 @@ class Conversation:
             if data:
                 self._apply_sse_data(data)
 
-                if data.get("final"):
+                if data.get("final_sse_message"):
                     break
 
     def _stream(self, payload: dict[str, Any]) -> Generator[Response, None, None]:
@@ -273,5 +274,5 @@ class Conversation:
                 self._apply_sse_data(data)
                 yield self._build_response()
 
-                if data.get("final"):
+                if data.get("final_sse_message"):
                     break

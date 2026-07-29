@@ -81,7 +81,7 @@ DEFAULT_HEADERS: Final[dict[str, str]] = {
 SEND_BACK_TEXT: Final[bool] = True
 """Whether to receive full text in each streaming chunk (replace mode)."""
 
-USE_SCHEMATIZED_API: Final[bool] = False
+USE_SCHEMATIZED_API: Final[bool] = True
 """Whether to use the schematized API format."""
 
 PROMPT_SOURCE: Final[str] = "user"
