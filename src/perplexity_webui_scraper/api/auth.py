@@ -15,33 +15,54 @@ from perplexity_webui_scraper.config.client import ClientConfig
 
 
 def extract_token(authorization: str | None) -> str:
-    """Extract the raw session token from the ``Authorization: Bearer`` header.
+    """Extract the raw session token from the Authorization header.
+
+    Falls back to the saved cookie file (``.perplexity_cookie``) when no
+    Authorization header is provided, so the OTP web flow can persist the
+    token and the API server picks it up automatically.
 
     Args:
         authorization: Raw value of the ``Authorization`` header.
 
     Returns:
-        The session token string (everything after ``"Bearer "``).
+        The session token string.
 
     Raises:
-        HTTPException: 401 if the header is missing, not ``Bearer``, or empty.
+        HTTPException: 401 if no token is available from either source.
     """
-    if not authorization or not authorization.startswith(AUTH_BEARER_PREFIX):
-        raise HTTPException(
-            status_code=401,
-            detail=(
-                "Missing or invalid Authorization header. "
-                "Pass your Perplexity session token as: "
-                "Authorization: Bearer <token>"
-            ),
-        )
+    if authorization and authorization.startswith(AUTH_BEARER_PREFIX):
+        token = authorization[len(AUTH_BEARER_PREFIX) :]
+        if token:
+            return token
 
-    token = authorization[len(AUTH_BEARER_PREFIX) :]
+    # Fallback: load from saved cookie file (set by the /admin OTP flow).
+    # Override the location with PERPLEXITY_COOKIE_FILE.
+    from os import getenv
+    from pathlib import Path
 
-    if not token:
-        raise HTTPException(status_code=401, detail="Bearer token is empty.")
+    env_path = getenv("PERPLEXITY_COOKIE_FILE")
+    cookie_paths = [Path(env_path)] if env_path else []
+    cookie_paths += [
+        Path(".perplexity_cookie"),
+        Path.home() / ".perplexity_cookie",
+        Path.home() / "projets" / "perplexity-proxy" / ".perplexity_cookie",
+    ]
 
-    return token
+    for cookie_path in cookie_paths:
+        if cookie_path.exists():
+            token = cookie_path.read_text().strip()
+            if token:
+                return token
+
+    raise HTTPException(
+        status_code=401,
+        detail=(
+            "Missing or invalid Authorization header. "
+            "Pass your Perplexity session token as: "
+            "Authorization: Bearer <token>, "
+            "or save it to .perplexity_cookie via the /admin OTP flow."
+        ),
+    )
 
 
 class ClientPool:
