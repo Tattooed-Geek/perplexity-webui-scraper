@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+from asyncio import get_running_loop
 from os.path import commonprefix
 from time import time
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
 
     from perplexity_webui_scraper._internal.types import FileInput
     from perplexity_webui_scraper.core.conversation import Conversation
+    from perplexity_webui_scraper.core.response import Response
 
 
 router = APIRouter()
@@ -155,6 +158,59 @@ async def chat_completions(
     )
 
 
+async def _iter_responses(conversation: Conversation) -> AsyncGenerator[Response, None]:
+    """Bridge the blocking ``Conversation`` iterator into an async generator.
+
+    Iterating a ``Conversation`` performs blocking network reads.  Doing that
+    directly inside an async generator never yields control back to the event
+    loop between frames, so uvicorn cannot flush anything until the whole
+    response is complete — the client receives every SSE delta at once and
+    token-by-token rendering is lost.
+
+    A worker thread drains the synchronous iterator and hands each frame to the
+    event loop through a queue, letting the caller flush deltas as they arrive.
+
+    Args:
+        conversation: Active streaming ``Conversation``.
+
+    Yields:
+        ``Response`` snapshots in arrival order.
+
+    Raises:
+        Exception: Re-raises whatever the worker thread raised, in the caller's
+            context.
+    """
+    loop = get_running_loop()
+    queue: asyncio.Queue[object] = asyncio.Queue()
+    done = object()
+
+    def drain() -> None:
+        """Consume the blocking iterator, forwarding frames to the loop."""
+        try:
+            for response in conversation:
+                loop.call_soon_threadsafe(queue.put_nowait, response)
+        except BaseException as exc:  # noqa: BLE001 - forwarded to the caller
+            loop.call_soon_threadsafe(queue.put_nowait, exc)
+        else:
+            loop.call_soon_threadsafe(queue.put_nowait, done)
+
+    worker = loop.run_in_executor(None, drain)
+
+    try:
+        while True:
+            item = await queue.get()
+
+            if item is done:
+                break
+
+            if isinstance(item, BaseException):
+                raise item
+
+            yield cast("Response", item)
+    finally:
+        await worker
+
+
 async def _stream_response(
     conversation: Conversation,
     model_id: str,
@@ -179,7 +235,7 @@ async def _stream_response(
     ).to_sse_line()
 
     try:
-        for response in conversation:
+        async for response in _iter_responses(conversation):
             # Prefer answer (full text) over last_chunk (last incremental piece)
             current = response.answer or response.last_chunk or ""
 
