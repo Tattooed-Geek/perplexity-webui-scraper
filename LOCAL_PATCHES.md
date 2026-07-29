@@ -20,7 +20,7 @@ Symptômes de départ :
 - 47 modèles affichés en statut `unknown` dans Open WebUI ;
 - bearer token obligatoire à chaque requête.
 
-## Les 4 commits
+## Les 6 commits
 
 | Commit | Portée | Correctif |
 |---|---|---|
@@ -28,6 +28,8 @@ Symptômes de départ :
 | `3e87d80` | `api/routes/completions.py` | Émettre le texte complet, pas seulement le dernier fragment |
 | `f6e2848` | `api/auth.py` | Cookie de session en repli quand l'en-tête `Authorization` est absent |
 | `6b2f4a9` | `api/routes/models.py`, `api/schemas/response.py` | Filtrer les modèles non testés + `created` réel |
+| `f196a7b` | `core/parser.py`, `core/conversation.py` | Streamer les deltas `markdown_block` intermédiaires |
+| `03380c2` | `api/routes/completions.py` | Libérer la boucle d'événements pour flusher au fil de l'eau |
 
 ### 1. Terminaison du flux SSE (`47ad98f`)
 
@@ -81,6 +83,51 @@ comme une date résolvent epoch 0 en 1970 et affichent « unknown ».
 Le filtrage ne touche que le catalogue. La résolution dans
 `/v1/chat/completions` est inchangée : un id filtré est rejeté avec le
 HTTP 400 habituel.
+
+### 5. Deltas intermédiaires perdus (`f196a7b`)
+
+Pendant la génération, Perplexity émet des trames dont le champ `text` ne
+contient que les métadonnées d'étapes pro-search (**aucune étape `FINAL`**),
+tandis que les deltas de la réponse vivent dans
+`blocks[].markdown_block.chunks` avec `progress == "IN_PROGRESS"`.
+
+`process_sse_data()` atteignait d'abord la branche `text`, n'y trouvait pas
+d'étape `FINAL`, et retournait vide — toutes les trames intermédiaires
+étaient donc jetées. Mesuré sur l'API : Perplexity envoyait du contenu entre
+1.79s et 4.47s, mais le proxy n'émettait rien avant 5.81s.
+
+- `parser.py` : ajout de `_process_markdown_blocks()`, consulté **avant** la
+  branche `text`.
+- `conversation.py` : les trames `IN_PROGRESS` ne portent que les fragments
+  nouvellement produits (`chunk_starting_offset` est un index de *chunk*, pas
+  de caractère). Elles sont marquées `_markdown_incremental` dans `raw_data`
+  et **concaténées** au lieu de remplacer l'accumulateur — sinon chaque
+  fragment écrasait le précédent, ce qui recréait le bug de troncature.
+
+La trame terminale `DONE` répète la liste complète et ajoute un champ
+`answer` assemblé : non marquée, elle reste autoritaire et remplace
+l'accumulateur.
+
+### 6. Boucle d'événements bloquée (`03380c2`)
+
+`_stream_response()` itérait la `Conversation` de façon **synchrone** depuis
+un générateur `async`. `Conversation.__iter__` fait des lectures réseau
+bloquantes : la boucle d'événements ne reprenait jamais la main entre deux
+trames, donc uvicorn ne pouvait rien flusher avant la fin.
+
+Résultat : même avec la bibliothèque qui streamait correctement, tous les
+deltas SSE arrivaient d'un coup — 42 événements en 15 ms, à t+6.19s. C'est
+du SSE valide, mais Open WebUI affichait un panneau vide six secondes puis
+collait la réponse entière, sans effet machine à écrire.
+
+`_iter_responses()` draine l'itérateur bloquant dans un thread worker et
+transmet chaque trame à la boucle via une `asyncio.Queue` avec
+`call_soon_threadsafe`. Les exceptions levées dans le thread sont
+retransmises et relancées dans le contexte de l'appelant, de sorte que la
+gestion d'erreur reste inchangée.
+
+Après correctif : premier delta à 1.79s au lieu de 6.19s, deltas étalés sur
+2.59s.
 
 ## Configuration
 
@@ -140,8 +187,30 @@ Résultats mesurés sur l'API en production :
 - non-streaming : `"4"` ;
 - streaming (3 phrases) : 25 deltas / 349 caractères ;
 - streaming (court) : `"Bon"` → `"jour"` ;
+- **streaming progressif : premier delta à 1.79s, deltas étalés sur 2.59s** ;
 - sans en-tête `Authorization` : HTTP 200 ;
-- `openai/gpt4o` (filtré) : HTTP 400.
+- `openai/gpt4o` (filtré) : HTTP 400 ;
+- multi-tours via `thread_uuid` : contexte conservé.
+
+### Vérifier que le streaming est bien progressif
+
+Un `curl` classique n'expose pas le *timing* : les deltas peuvent tous
+arriver d'un coup et la sortie paraîtra identique. Horodater chaque trame :
+
+```bash
+curl -N -s -X POST http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"perplexity/best","messages":[{"role":"user","content":"Count slowly: one two three four five six seven eight nine ten"}],"stream":true}' \
+  | while IFS= read -r line; do
+      case "$line" in
+        data:*) printf '%s  %.60s\n' "$(date +%S.%N | cut -c1-6)" "$line" ;;
+      esac
+    done
+```
+
+Les horodatages doivent s'étaler sur plusieurs secondes. S'ils tiennent tous
+dans quelques millisecondes, la boucle d'événements est de nouveau bloquée
+(voir correctif 6).
 
 ## Rebaser sur upstream
 
