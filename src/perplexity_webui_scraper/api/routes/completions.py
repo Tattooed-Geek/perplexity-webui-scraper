@@ -180,7 +180,8 @@ async def _stream_response(
 
     try:
         for response in conversation:
-            current = response.last_chunk or response.answer or ""
+            # Prefer answer (full text) over last_chunk (last incremental piece)
+            current = response.answer or response.last_chunk or ""
 
             if current and current != last_content:
                 common_len = len(commonprefix([last_content, current]))
