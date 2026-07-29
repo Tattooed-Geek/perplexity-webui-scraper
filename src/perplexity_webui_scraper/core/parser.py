@@ -103,6 +103,21 @@ def process_sse_data(
     if not data.get("text") and "blocks" not in data:
         return None, [], search_results, {}
 
+    # Schematized API: incremental markdown_block frames.
+    #
+    # While generating, Perplexity emits frames whose "text" field holds only
+    # pro-search step metadata (no FINAL step) while the actual answer deltas
+    # live in blocks[].markdown_block.chunks with progress == "IN_PROGRESS".
+    # Those frames must be handled here, before the "text" branch below, or
+    # the incremental content is dropped and the whole answer only surfaces on
+    # the final frame — which kills token-by-token streaming for clients.
+    if "blocks" in data:
+        answer, chunks, updated, raw = _process_markdown_blocks(
+            data["blocks"], search_results, citation_mode
+        )
+        if answer is not None:
+            return answer, chunks, updated, raw
+
     # Schematized API format: blocks with workflow_block — use only when text is empty
     if "blocks" in data and not data.get("text"):
         return _process_blocks(data["blocks"], search_results, citation_mode)
@@ -209,6 +224,80 @@ def format_citations(
         return m.group(0)
 
     return CITATION_PATTERN.sub(replacer, text)
+
+
+def _process_markdown_blocks(
+    blocks: list[dict[str, Any]],
+    search_results: list[SearchResultItem],
+    citation_mode: CitationMode,
+) -> tuple[str | None, list[str], list[SearchResultItem], dict[str, Any]]:
+    """Extract answer text from the schematized ``markdown_block`` shape.
+
+    Perplexity streams the answer through frames carrying::
+
+        blocks: [
+            {
+                "intended_usage": "ask_text",
+                "markdown_block": {
+                    "progress": "IN_PROGRESS",
+                    "chunks": ["one two t"],
+                    "chunk_starting_offset": 0,
+                },
+            },
+            ...
+        ]
+
+    ``IN_PROGRESS`` frames carry only the newly produced chunks (the offset is
+    a chunk index, not a character index), so callers must accumulate them.
+    The terminal ``DONE`` frame repeats the full chunk list and adds a complete
+    ``answer`` field.
+
+    Args:
+        blocks: The ``blocks`` list from an SSE frame.
+        search_results: Current search results, used for citation formatting.
+        citation_mode: Citation rendering mode.
+
+    Returns:
+        Same 4-tuple as :func:`process_sse_data`.  ``answer`` is ``None`` when
+        no ``ask_text`` markdown block is present, signalling the caller to try
+        another strategy.
+    """
+    for block in blocks:
+        if block.get("intended_usage") != "ask_text":
+            continue
+
+        mb = block.get("markdown_block")
+
+        if not isinstance(mb, dict):
+            continue
+
+        raw_chunks = [c for c in (mb.get("chunks") or []) if c]
+        # DONE frames provide the assembled answer; IN_PROGRESS ones do not,
+        # so fall back to joining the chunks carried by this frame.
+        answer_text = mb.get("answer") or ("".join(raw_chunks) if raw_chunks else None)
+
+        if answer_text is None:
+            continue
+
+        formatted_answer = format_citations(answer_text, citation_mode, search_results)
+        formatted_chunks = [
+            formatted
+            for chunk in raw_chunks
+            for formatted in (format_citations(chunk, citation_mode, search_results),)
+            if formatted is not None
+        ]
+
+        # Signal to the caller that these chunks extend the answer rather than
+        # replace it, so it can accumulate instead of overwriting.  Consumed
+        # (and removed) by Conversation._apply_sse_data.
+        raw: dict[str, Any] = {}
+
+        if not mb.get("answer"):
+            raw["_markdown_incremental"] = True
+
+        return formatted_answer, formatted_chunks, search_results, raw
+
+    return None, [], search_results, {}
 
 
 def _process_blocks(

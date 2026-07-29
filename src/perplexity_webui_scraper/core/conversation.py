@@ -231,14 +231,26 @@ class Conversation:
 
         answer, chunks, updated_results, raw_data = process_sse_data(data, self._search_results, self._citation_mode)
 
+        # Incremental markdown frames carry only the newly produced fragments,
+        # so append them instead of replacing the accumulated answer.  A frame
+        # without this marker (e.g. the terminal DONE frame) is authoritative
+        # and replaces whatever was accumulated.
+        incremental = bool(raw_data.pop("_markdown_incremental", False)) if raw_data else False
+
         if updated_results is not self._search_results:
             self._search_results = updated_results
 
         if answer is not None:
-            self._answer = answer
+            if incremental:
+                self._answer = (self._answer or "") + answer
+            else:
+                self._answer = answer
 
         if chunks:
-            self._chunks = chunks
+            if incremental:
+                self._chunks = self._chunks + chunks
+            else:
+                self._chunks = chunks
 
         if raw_data:
             self._raw_data = raw_data
