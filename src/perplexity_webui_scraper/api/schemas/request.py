@@ -41,27 +41,54 @@ ContentPart = ContentPartText | ContentPartImageUrl
 """Union of all supported content part types."""
 
 
+class ToolCallFunction(BaseModel):
+    """Function call within a tool call."""
+
+    name: str
+    arguments: str
+
+
+class ToolCall(BaseModel):
+    """A tool call requested by the assistant."""
+
+    id: str
+    type: Literal["function"] = "function"
+    function: ToolCallFunction
+
+
 class ChatMessage(BaseModel):
     """A single message in a conversation.
 
     Attributes:
-        role: Message author: ``"system"``, ``"user"``, or ``"assistant"``.
+        role: Message author: ``"system"``, ``"user"``, ``"assistant"``,
+            or ``"tool"`` (tool results are converted to text for Perplexity).
         content: Either a plain string or a list of :data:`ContentPart` objects
-            for multimodal messages.
+            for multimodal messages.  May be ``None`` for assistant messages
+            that contain only ``tool_calls``.
+        tool_calls: Optional list of tool calls (assistant messages only).
+        tool_call_id: Optional ID linking this tool result to the original
+            tool call (``role="tool"`` messages only).
     """
 
-    role: Literal["system", "user", "assistant"]
-    content: str | list[ContentPart]
+    model_config = ConfigDict(extra="allow")
+
+    role: Literal["system", "developer", "user", "assistant", "tool"]
+    content: str | list[ContentPart] | None = None
+    tool_calls: list[ToolCall] | None = None
+    tool_call_id: str | None = None
 
     def text(self) -> str:
         """Return the plain-text portion of this message.
 
         For multimodal messages, concatenates all ``ContentPartText`` blocks
-        with newlines.
+        with newlines.  Returns ``""`` if content is ``None``.
 
         Returns:
             Plain-text string.
         """
+        if self.content is None:
+            return ""
+
         if isinstance(self.content, str):
             return self.content
 
@@ -76,7 +103,7 @@ class ChatMessage(BaseModel):
         Returns:
             List of ``(bytes, filename, mimetype)`` tuples.
         """
-        if isinstance(self.content, str):
+        if self.content is None or isinstance(self.content, str):
             return []
 
         results: list[tuple[bytes, str, str]] = []
